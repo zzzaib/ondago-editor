@@ -30,7 +30,12 @@ def heavy(fn):
 
 @heavy
 def full_auto(job: Job, cfg: dict, log, progress) -> str:
-    """Raw video -> analysis -> (asks only if B-roll is missing) -> render -> export."""
+    """Raw video -> analysis -> (asks only if B-roll is missing) -> render -> export.
+    make = "clips": long video / stream -> the best moments as separate clips (+ 9:16 versions)."""
+    if cfg.get("make") == "clips":
+        from .pipeline import clips
+        clips.find(job, cfg, log, progress)
+        return "rendered"
     runner.analyze(job, cfg, log, lambda p, m: progress(p * 0.55, m))
     if _stops(job, cfg):
         return job.plan["stage"]
@@ -47,6 +52,10 @@ def _stops(job: Job, cfg: dict) -> bool:
 
 @heavy
 def render(job: Job, cfg: dict, log, progress) -> str:
+    if job.plan.get("mode") == "clips":
+        from .pipeline import clips
+        clips.render_all(job, cfg, log, progress)
+        return "rendered"
     runner.render_all(job, cfg, log, progress)
     return "rendered"
 

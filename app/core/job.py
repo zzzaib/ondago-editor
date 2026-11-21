@@ -35,12 +35,16 @@ class Job:
             self.plan = json.loads(self.plan_file.read_text(encoding="utf-8"))
 
     @classmethod
-    def create(cls, source: str | Path) -> "Job":
-        source = Path(source).resolve()
+    def create(cls, source: "str | Path | list", **extra) -> "Job":
+        """One video, or a list of clips (joined in that order when the edit starts)."""
+        sources = [str(Path(s).resolve()) for s in source] if isinstance(source, (list, tuple)) else []
+        source = Path(sources[0] if sources else source).resolve()
         stem = re.sub(r"[^A-Za-z0-9_-]+", "_", source.stem)[:40] or "video"
         folder = JOBS / f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}"
         job = cls(folder)
-        job.plan = {"source": str(source), "created": time.time(), "stage": "new"}
+        job.plan = {"source": str(source), "created": time.time(), "stage": "new", **extra}
+        if len(sources) > 1:
+            job.plan["sources"] = sources
         job.save()
         return job
 

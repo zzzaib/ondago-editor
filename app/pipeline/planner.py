@@ -45,6 +45,11 @@ EDIT_SCHEMA = {
     "type": "object",
     "properties": {
         "retakes": {"type": "array", "items": {"type": "integer"}},
+        # words inside a segment the speaker abandoned mid-sentence ("so what we need to - ")
+        "false_starts": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"segment_id": {"type": "integer"}, "text": {"type": "string"}},
+            "required": ["segment_id", "text"]}},
     },
     "required": ["retakes"],
 }
@@ -121,6 +126,7 @@ class Planner:
         self.model = cfg.get("llm_model", "qwen3.5:9b")
         self.llm = Ollama(cfg.get("ollama_url", "http://127.0.0.1:11434"), log=log)
         self.ok = True
+        self.false_starts: list[dict] = []  # filled by find_retakes: [{segment_id, text}]
 
     def _ask(self, prompt: str, schema: dict) -> dict | None:
         if not self.ok:
@@ -148,11 +154,19 @@ class Planner:
                 "Find segments that must be REMOVED because the speaker repeated / restarted / fumbled them "
                 "(false starts, abandoned sentences, a line said twice where a later take is better, "
                 "'wait let me say that again', mic checks, off-camera talk). Keep the LAST good take. "
-                "Never remove unique content. Return their ids in 'retakes' (empty list if none).\n\n"
+                "Never remove unique content. Return their ids in 'retakes' (empty list if none).\n"
+                "Separately, inside segments you KEEP, list words the speaker started and abandoned before saying "
+                "the finished version (e.g. 'so what we need to so the main thing is' -> 'so what we need to', or an "
+                "unfinished clause like 'the reason is because the'). Put them in 'false_starts' as "
+                "{segment_id, text} with the EXACT words copied from the transcript (2-12 words). "
+                "Only real abandoned words, never a finished sentence.\n\n"
                 + "\n".join(chunk), EDIT_SCHEMA)
             if r is None:
                 return []
             ids.update(i for i in r.get("retakes", []) if isinstance(i, int) and i in valid)
+            for it in r.get("false_starts", []) or []:
+                if isinstance(it, dict) and it.get("segment_id") in valid and isinstance(it.get("text"), str):
+                    self.false_starts.append({"segment_id": it["segment_id"], "text": it["text"]})
         # safety: never let the model delete more than 35% of the video
         if len(ids) > max(2, 0.35 * len(segments)):
             self.log("LLM flagged too many retakes; ignoring its retake list.")

@@ -43,7 +43,12 @@ def fmt_dur(s: float) -> str:
 
 
 # ------------------------------------------------------------------ widgets
+VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v", ".avi", ".webm", ".ts", ".flv")
+
+
 class DropZone(QFrame):
+    """Drop / pick one video, or several clips (they're joined in order into one edit)."""
+
     def __init__(self, on_file):
         super().__init__()
         self.setObjectName("drop")
@@ -53,16 +58,17 @@ class DropZone(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         lay = QVBoxLayout(self)
         lay.addStretch()
-        for text, name in (("🎬", "h1"), ("Drop your raw video here", "h2"), ("or click to choose  ·  MP4, MOV, MKV", "muted")):
+        for text, name in (("🎬", "h1"), ("Drop your raw video here", "h2"),
+                           ("or click to choose  ·  MP4, MOV, MKV  ·  pick several clips to join them", "muted")):
             lb = label(text, name)
             lb.setAlignment(Qt.AlignCenter)
             lay.addWidget(lb)
         lay.addStretch()
 
     def mousePressEvent(self, e):
-        f, _ = QFileDialog.getOpenFileName(self, "Choose raw video", "", VIDEO_FILTER)
-        if f:
-            self.on_file(f)
+        fs, _ = QFileDialog.getOpenFileNames(self, "Choose raw video (or several clips)", "", VIDEO_FILTER)
+        if fs:
+            self.on_file(fs)
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
@@ -75,8 +81,9 @@ class DropZone(QFrame):
     def dropEvent(self, e):
         self._hover(False)
         urls = [u.toLocalFile() for u in e.mimeData().urls()]
+        urls = [u for u in urls if u.lower().endswith(VIDEO_EXT)]
         if urls:
-            self.on_file(urls[0])
+            self.on_file(sorted(urls, key=lambda p: Path(p).name.lower()))
 
     def _hover(self, on: bool):
         self.setProperty("hover", on)
@@ -153,6 +160,7 @@ class CreateTab(QScrollArea):
         outer.addStretch(1)
         s = win.cfg
         self.path: str | None = None
+        self.paths: list[str] = []
         self.task: Task | None = None
         self.last_job: Job | None = None
 
@@ -177,11 +185,25 @@ class CreateTab(QScrollArea):
         info.addWidget(self.fname)
         info.addWidget(self.fmeta)
         fl.addLayout(info, 1)
+        btns = QVBoxLayout()
         ch = QPushButton("Change video")
         ch.clicked.connect(self.drop.mousePressEvent)
-        fl.addWidget(ch)
+        add = QPushButton("＋  Add clips")
+        add.setToolTip("Add more clips to this edit. They are joined in the order shown (drag to reorder).")
+        add.clicked.connect(self._add_clips)
+        btns.addWidget(ch)
+        btns.addWidget(add)
+        fl.addLayout(btns)
         self.filecard.hide()
         col.addWidget(self.filecard)
+        self.cliplist = QListWidget()
+        self.cliplist.setDragDropMode(QListWidget.InternalMove)
+        self.cliplist.setMaximumHeight(150)
+        self.cliplist.setToolTip("Drag to change the order. Select a clip and press Delete to remove it.")
+        self.cliplist.model().rowsMoved.connect(self._clips_reordered)
+        self.cliplist.installEventFilter(self)
+        self.cliplist.hide()
+        col.addWidget(self.cliplist)
 
         # ---- style presets
         hdr = QHBoxLayout()
@@ -202,6 +224,17 @@ class CreateTab(QScrollArea):
 
         # ---- outputs
         col.addWidget(label("Make", "h2"))
+        mrow = QHBoxLayout()
+        self.make = combo([("✨  An edited video (YouTube + Reel)", "edit"),
+                           ("✂️  The best clips from a long video / stream", "clips")], s.get("make", "edit"))
+        self.make.setMinimumWidth(330)
+        self.make.setToolTip("Best clips: for streams, gameplay and long recordings. OnDaGo finds the moments worth "
+                             "posting (big reactions, loud and action-packed parts, great lines), rates them, and cuts "
+                             "each one in the same resolution as your video, plus a 9:16 Reel version.")
+        self.make.currentIndexChanged.connect(self._make_changed)
+        mrow.addWidget(self.make)
+        mrow.addStretch()
+        col.addLayout(mrow)
         orow = QHBoxLayout()
         self.o_yt = QPushButton("▶  YouTube  16:9")
         self.o_reel = QPushButton("📱  Instagram Reel  9:16")
@@ -213,8 +246,38 @@ class CreateTab(QScrollArea):
         self.reel_mode = combo([("Reel: full if under 3 min", "auto"), ("Reel: best highlight", "highlight"),
                                 ("Reel: full video", "full")], s.get("reel_mode", "auto"))
         orow.addWidget(self.reel_mode)
+        self.o_cap = QPushButton("💬  Captions")
+        self.o_cap.setObjectName("chip")
+        self.o_cap.setCheckable(True)
+        self.o_cap.setChecked(bool(s.get("captions", True)))
+        self.o_cap.setToolTip("Burn word-by-word captions into the videos. You can switch them off later in Review "
+                              "and re-render without editing again.")
+        orow.addWidget(self.o_cap)
         orow.addStretch()
-        col.addLayout(orow)
+        self.orow_w = QWidget()
+        self.orow_w.setLayout(orow)
+        orow.setContentsMargins(0, 0, 0, 0)
+        col.addWidget(self.orow_w)
+        crow = QHBoxLayout()
+        crow.setContentsMargins(0, 0, 0, 0)
+        self.c_count = combo([("Up to 3 clips", 3), ("Up to 6 clips", 6), ("Up to 10 clips", 10), ("Up to 15 clips", 15)],
+                             int(s.get("clips_count", 6)))
+        self.c_len = combo([("15-60 s each", "15-60"), ("10-30 s (short)", "10-30"), ("30-90 s (longer)", "30-90")],
+                           f"{int(s.get('clips_min_seconds', 15))}-{int(s.get('clips_max_seconds', 60))}")
+        self.c_vert = combo([("+ Reel 9:16 (blurred background)", "blur"), ("+ Reel 9:16 (centre crop)", "crop"),
+                             ("Original size only", "none")], s.get("clips_vertical", "blur"))
+        self.c_minscore = combo([("Only great moments (7+)", 7), ("Good and better (6+)", 6), ("Anything decent (5+)", 5)],
+                           int(s.get("clips_min_score", 6)))
+        for w in (self.c_count, self.c_len, self.c_vert, self.c_minscore):
+            crow.addWidget(w)
+        crow.addStretch()
+        self.clips_w = QWidget()
+        self.clips_w.setLayout(crow)
+        col.addWidget(self.clips_w)
+        self.clips_hint = label("Each clip keeps your video's resolution and frame rate. The Reel versions get "
+                                "captions and a hook line on top. You'll see a score and the reason for every clip.",
+                                "muted", True)
+        col.addWidget(self.clips_hint)
 
         # ---- advanced
         self.adv_btn = QPushButton("Advanced options  ▾")
@@ -273,6 +336,7 @@ class CreateTab(QScrollArea):
         self._clock = QTimer(self)
         self._clock.timeout.connect(self._tick)
         self.sync_preset()
+        self._make_changed()
 
     # ------------------------------------------------------------ advanced options
     def _build_advanced(self, s: dict):
@@ -308,7 +372,10 @@ class CreateTab(QScrollArea):
         self.c_fill = chk("Remove um / uh", "remove_fillers")
         self.c_sil = chk("Remove silences", "remove_silences")
         self.c_ret = chk("Remove retakes (only when repeated)", "remove_retakes")
-        for w in (self.c_fill, self.c_sil, self.c_ret):
+        self.c_fs = chk("Remove unfinished sentences / false starts", "remove_false_starts")
+        self.c_fs.setToolTip("Cuts words you started and dropped, e.g. \"so what we need to... so the main thing is\", "
+                             "stutters (\"the the\") and cut-off words. You can bring any of them back in Review > Cuts.")
+        for w in (self.c_fill, self.c_sil, self.c_ret, self.c_fs):
             v.addWidget(w)
         self.rot = combo([("Auto-fix", "auto"), ("As recorded", "0"), ("Rotate right", "90"), ("Rotate left", "270"),
                           ("Upside down", "180")], str(s.get("rotation", "auto")))
@@ -327,6 +394,9 @@ class CreateTab(QScrollArea):
         self.cap = combo([("Bold pop", "bold_pop"), ("Clean box", "clean"), ("Minimal", "minimal"), ("No captions", "off")],
                          s["caption_style"] if s.get("captions", True) else "off")
         row(v, "Captions", self.cap)
+        self._cap_style = s.get("caption_style", "bold_pop")
+        self.o_cap.toggled.connect(self._cap_chip)
+        self.cap.currentIndexChanged.connect(self._cap_combo)
         self.script = combo([("Auto", "auto"), ("Hinglish (Roman)", "hinglish"), ("Native script", "native")],
                             s.get("caption_script", "auto"))
         row(v, "Caption script", self.script)
@@ -381,12 +451,32 @@ class CreateTab(QScrollArea):
         self.blayout = combo([("Auto", "auto"), ("Always split-screen", "split"), ("Full-screen cutaways", "full")],
                              s.get("broll_layout", "auto"))
         row(v, "Layout", self.blayout)
+        self.blic = combo([("Free stock + public domain", "free"), ("Public domain / CC0 only", "public_domain")],
+                          s.get("broll_license", "free"))
+        self.blic.setToolTip("Every online clip is copyright-safe: Pixabay / Pexels (free licence, no credit needed), "
+                             "public-domain and CC0 videos from Wikimedia Commons, NASA footage and CC0 photos.\n"
+                             "'Public domain only' skips the stock sites. The licence of every clip is saved next "
+                             "to your export.")
+        row(v, "Licence", self.blic)
         self.c_review = QCheckBox("Let me review before rendering")
         self.c_review.setChecked(bool(s.get("review_before_render", False)))
         v.addWidget(self.c_review)
         v.addStretch()
         grid.addWidget(fr, 1, 1)
         QTimer.singleShot(1500, self._check_ai)
+
+    def _cap_chip(self, on: bool):
+        if on == (self.cap.currentData() != "off"):
+            return
+        self.cap.setCurrentIndex(max(0, self.cap.findData(self._cap_style if on else "off")))
+
+    def _cap_combo(self, *_):
+        cur = self.cap.currentData()
+        if cur != "off":
+            self._cap_style = cur
+        self.o_cap.blockSignals(True)
+        self.o_cap.setChecked(cur != "off")
+        self.o_cap.blockSignals(False)
 
     def _toggle_adv(self, on: bool):
         self.adv.setVisible(on)
@@ -415,6 +505,7 @@ class CreateTab(QScrollArea):
         return {
             "remove_fillers": self.c_fill.isChecked(), "remove_silences": self.c_sil.isChecked(),
             "remove_retakes": self.c_ret.isChecked(), "captions": cap != "off",
+            "remove_false_starts": self.c_fs.isChecked(), "broll_license": self.blic.currentData(),
             "caption_style": cap if cap != "off" else self.win.cfg.get("caption_style", "bold_pop"),
             "caption_script": self.script.currentData(), "zoom_style": self.zoom.currentData(),
             "smooth_zoom": self.c_push.isChecked(), "callouts": self.c_call.isChecked(),
@@ -428,7 +519,11 @@ class CreateTab(QScrollArea):
             "text_behind": self.c_behind.isChecked(), "screen_mode": self.screen.currentData(),
             "language": self.lang.currentData(), "output_youtube": self.o_yt.isChecked(),
             "output_reel": self.o_reel.isChecked(), "reel_mode": self.reel_mode.currentData(),
-            "review_before_render": self.c_review.isChecked(),
+            "review_before_render": self.c_review.isChecked(), "make": self.make.currentData(),
+            "clips_count": self.c_count.currentData(), "clips_vertical": self.c_vert.currentData(),
+            "clips_min_score": self.c_minscore.currentData(),
+            "clips_min_seconds": int(self.c_len.currentData().split("-")[0]),
+            "clips_max_seconds": int(self.c_len.currentData().split("-")[1]),
             "max_pause": self.win.cfg.get("max_pause", 0.45),
         }
 
@@ -436,6 +531,7 @@ class CreateTab(QScrollArea):
         p = presets_mod.BY_ID[pid]["options"]
         self._applying = True
         cb = {"remove_fillers": self.c_fill, "remove_silences": self.c_sil, "remove_retakes": self.c_ret,
+              "remove_false_starts": self.c_fs,
               "smooth_zoom": self.c_push, "callouts": self.c_call, "progress_bar": self.c_bar, "sfx": self.c_sfx,
               "color_grade": self.c_grade, "music": self.c_music, "doodles": self.c_dood,
               "doodle_outline": self.c_outline, "callout_doodles": self.c_cdood, "vox_graphics": self.c_vox,
@@ -466,31 +562,86 @@ class CreateTab(QScrollArea):
         self.preset_state.setVisible(cur == "custom")
 
     # ------------------------------------------------------------ file
-    def set_file(self, f: str):
-        self.path = f
+    def set_file(self, f):
+        """One path or a list of clips (joined in order)."""
+        fs = [str(x) for x in (f if isinstance(f, (list, tuple)) else [f]) if x]
+        if not fs:
+            return
+        self.paths = fs
+        self._show_files()
+
+    def _add_clips(self):
+        fs, _ = QFileDialog.getOpenFileNames(self, "Add clips to this edit", "", VIDEO_FILTER)
+        if fs:
+            self.paths += [f for f in fs if f not in self.paths]
+            self._show_files()
+
+    def _clips_reordered(self, *_):
+        self.paths = [self.cliplist.item(i).data(Qt.UserRole) for i in range(self.cliplist.count())]
+        self._show_files(relist=False)
+
+    def eventFilter(self, obj, ev):
+        from PySide6.QtCore import QEvent
+        if obj is getattr(self, "cliplist", None) and ev.type() == QEvent.KeyPress and ev.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            row = self.cliplist.currentRow()
+            if 0 <= row < len(self.paths) and len(self.paths) > 1:
+                self.paths.pop(row)
+                self._show_files()
+            return True
+        return super().eventFilter(obj, ev)
+
+    def _show_files(self, relist: bool = True):
+        self.path = self.paths[0]
+        multi = len(self.paths) > 1
         self.drop.hide()
         self.filecard.show()
-        self.fname.setText(Path(f).name)
+        self.fname.setText(f"{len(self.paths)} clips, joined in this order" if multi else Path(self.path).name)
         self.fmeta.setText("Reading video…")
         self.thumb.setText("🎞️")
         self.start.setEnabled(True)
-        t = Task(_probe_and_thumb, f)
+        if relist:
+            self.cliplist.clear()
+            for i, f in enumerate(self.paths):
+                it = QListWidgetItem(f"{i + 1}.  {Path(f).name}")
+                it.setData(Qt.UserRole, f)
+                self.cliplist.addItem(it)
+        else:
+            for i in range(self.cliplist.count()):
+                self.cliplist.item(i).setText(f"{i + 1}.  {Path(self.cliplist.item(i).data(Qt.UserRole)).name}")
+        self.cliplist.setVisible(multi)
+        t = Task(_probe_and_thumb, list(self.paths))
         t.done.connect(self._file_info)
         t.failed.connect(lambda e: self.fmeta.setText("Couldn't read this file"))
         self._probe = t
         t.start()
 
     def _file_info(self, res):
-        info, thumb = res
-        if not info:
+        infos, thumb = res
+        if not infos:
             return
+        info = infos[0]
         shape = "vertical" if info["height"] > info["width"] else "landscape"
-        self.fmeta.setText(f"{fmt_dur(info['duration'])}  ·  {info['width']}×{info['height']} {shape}  ·  "
-                           f"{info['fps']:.0f} fps")
+        total = sum(i["duration"] for i in infos)
+        extra = ""
+        if len(infos) > 1:
+            same = len({(i["width"], i["height"], round(i["fps"])) for i in infos}) == 1
+            extra = "  ·  same format, joined without re-encoding" if same else \
+                f"  ·  mixed formats: all matched to {info['width']}×{info['height']}"
+        self.fmeta.setText(f"{fmt_dur(total)}  ·  {info['width']}×{info['height']} {shape}  ·  "
+                           f"{info['fps']:.0f} fps{extra}")
+        if total > 25 * 60 and self.make.currentData() == "edit":
+            self.fmeta.setText(self.fmeta.text() + "\nLong video or stream? Choose “The best clips” under Make.")
         if thumb:
             pm = QPixmap(thumb)
             if not pm.isNull():
                 self.thumb.setPixmap(pm.scaled(128, 72, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def _make_changed(self, *_):
+        clips = self.make.currentData() == "clips"
+        self.orow_w.setVisible(not clips)
+        self.clips_w.setVisible(clips)
+        self.clips_hint.setVisible(clips)
+        self.start.setText("✂️  Find my best clips" if clips else "✨  Edit my video")
 
     # ------------------------------------------------------------ run
     def collect(self) -> dict:
@@ -503,16 +654,18 @@ class CreateTab(QScrollArea):
     def run(self):
         if not self.path or not Path(self.path).exists():
             return
+        self.paths = [p for p in self.paths if Path(p).exists()] or [self.path]
         cfg = self.collect()
-        if not (cfg["output_youtube"] or cfg["output_reel"]):
+        if cfg["make"] != "clips" and not (cfg["output_youtube"] or cfg["output_reel"]):
             QMessageBox.warning(self, "Nothing to make", "Pick YouTube, Reel or both.")
             return
-        job = Job.create(self.path)
+        job = Job.create(self.paths if len(self.paths) > 1 else self.path, make=cfg["make"])
         self.win.current_job = self.last_job = job
         self.start.setEnabled(False)
         self.start.setText("Editing…")
         self.prog.show()
-        self.p_title.setText(f"Editing {Path(self.path).name}")
+        self.p_title.setText(("Finding the best clips in " if cfg["make"] == "clips" else "Editing ") +
+                             (f"{len(self.paths)} clips" if len(self.paths) > 1 else Path(self.path).name))
         for i in range(self.done_row.count()):
             w = self.done_row.itemAt(i).widget()
             if w:
@@ -542,7 +695,7 @@ class CreateTab(QScrollArea):
     def _end(self):
         self._clock.stop()
         self.start.setEnabled(True)
-        self.start.setText("✨  Edit my video")
+        self._make_changed()
 
     def finished(self, job: Job, stage: str):
         self._end()
@@ -550,7 +703,15 @@ class CreateTab(QScrollArea):
         self.last_job = job
         self.win.projects.refresh()
         self.bar.setValue(1000)
-        if stage == "rendered":
+        if stage == "rendered" and job.plan.get("mode") == "clips":
+            n = len([c for c in job.plan.get("clips", []) if c.get("enabled", True)])
+            self.stepper.set_progress(1.0)
+            self.p_title.setText(f"{n} clip(s) ready 🎉" if n else "No clips found")
+            self.status.setText(f"Saved to {job.plan.get('export_dir', '')}")
+            self.b_watch.show()
+            self.b_folder.show()
+            self.win.notify("Clips ready", f"{n} clip(s) saved to {job.plan.get('export_dir', '')}")
+        elif stage == "rendered":
             self.stepper.set_progress(1.0)
             self.p_title.setText("Your edit is ready 🎉")
             self.status.setText(f"Saved to {job.plan.get('export_dir', '')}")
@@ -579,9 +740,11 @@ class CreateTab(QScrollArea):
         self.win.projects.refresh()
 
 
-def _probe_and_thumb(path: str, log, progress):
+def _probe_and_thumb(paths, log, progress):
     from ..core import ffmpeg
-    info = ffmpeg.probe(path)
+    paths = paths if isinstance(paths, list) else [paths]
+    infos = [ffmpeg.probe(p) for p in paths]
+    info, path = infos[0], paths[0]
     out = DATA / "pick_thumb.jpg"
     try:
         ffmpeg.run(["-ss", f"{min(2.0, info['duration'] / 3):.2f}", "-i", path, "-frames:v", "1", "-vf", "scale=256:-2",
@@ -589,7 +752,7 @@ def _probe_and_thumb(path: str, log, progress):
         thumb = str(out)
     except Exception:  # noqa: BLE001
         thumb = ""
-    return info, thumb
+    return infos, thumb
 
 
 # ------------------------------------------------------------------ Projects

@@ -11,7 +11,7 @@ from typing import Callable
 
 from ..core import ffmpeg
 from ..core.job import Job
-from . import captions, cuts, face, render
+from . import captions, cuts, face, render, restarts
 from . import layout as layout_mod
 from .broll import BrollResolver, build_slots
 from .planner import Planner, fmt_time
@@ -37,9 +37,27 @@ class Stages:
 
 
 # =================================================================== ANALYZE
-def analyze(job: Job, cfg: dict, log: Log, progress: Prog) -> None:
-    st = Stages({"probe": 2, "transcribe": 22, "llm": 25, "faces": 6, "broll": 25, "thumbs": 20}, progress)
+def join_sources(job: Job, cfg: dict, log: Log, progress: Prog) -> bool:
+    """Several clips picked for one edit: join them (in order) into one source video first."""
     plan = job.plan
+    srcs = [s for s in plan.get("sources", []) if Path(s).exists()]
+    if len(srcs) < 2 or plan.get("merged"):
+        return False
+    from . import merge
+    merged, parts = merge.join(srcs, job.dir / f"{Path(srcs[0]).stem}_joined.mp4", log, progress,
+                               cfg.get("encoder", "auto"))
+    plan.update({"origin_source": srcs[0], "source": str(merged), "parts": parts, "merged": True})
+    job.save()
+    return True
+
+
+def analyze(job: Job, cfg: dict, log: Log, progress: Prog) -> None:
+    plan = job.plan
+    srcs = [s for s in plan.get("sources", []) if Path(s).exists()]
+    multi = len(srcs) > 1 and not plan.get("merged")
+    st = Stages({"join": 8 if multi else 0.01, "probe": 2, "transcribe": 22, "llm": 25, "faces": 6, "broll": 25,
+                 "thumbs": 20}, progress)
+    join_sources(job, cfg, log, st.sub("join"))
     src = job.source
     p = st.sub("probe")
     p(0, "Reading video")
@@ -122,6 +140,9 @@ def analyze(job: Job, cfg: dict, log: Log, progress: Prog) -> None:
         llm_ids = planner.find_retakes(segs)
         retake_ids = cuts.validate_retakes(tr, sorted(set(heur) | set(llm_ids)), heur, log)
         all_cuts += cuts.retake_cuts(tr, retake_ids)
+    if cfg.get("remove_false_starts", True) and segs:
+        p(0.255, "Finding unfinished sentences and false starts")
+        all_cuts += restarts.detect(tr, planner.false_starts, set(retake_ids), log)
     excluded = set(retake_ids)
     if tr["segments"]:
         audio = None
@@ -134,6 +155,7 @@ def analyze(job: Job, cfg: dict, log: Log, progress: Prog) -> None:
         all_cuts = cuts.protect_words(all_cuts, tr, vad, cfg, audio)
         log(f"Word protection: kept {before - sum(c['e'] - c['s'] for c in all_cuts):.2f}s that would have clipped words")
     plan["cuts"] = cuts.finalize(all_cuts)
+    plan["captions"] = caption_flags({}, cfg)
     visuals = {"broll": [], "callouts": [], "keywords": [], "zoom_ids": [], "doodles": []}
     meta: dict = {}
     if segs:
@@ -257,6 +279,13 @@ def _timeline(job: Job, cfg: dict):
     return keeps, pieces, tl, trk
 
 
+def caption_flags(plan: dict, cfg: dict) -> dict:
+    """Captions on/off per output. Set when the edit is made, switchable later in Review (re-render only)."""
+    on = bool(cfg.get("captions", True))
+    f = plan.get("captions") if isinstance(plan.get("captions"), dict) else {}
+    return {"youtube": bool(f.get("youtube", on)), "reel": bool(f.get("reel", on))}
+
+
 def _edit_words(job: Job, tl: Timeline, excluded_ranges) -> list[dict]:
     tr = job.load_json("transcript.json", {"segments": []})
     fillers = {cuts.norm(f) for f in job.plan.get("_filler_words", [])}
@@ -332,7 +361,7 @@ def render_all(job: Job, cfg: dict, log: Log, progress: Prog) -> dict:
         by = _styled(broll, lm, cfg)
         ass = captions.write(job.path("captions_youtube.ass"),
                              captions.build_ass(words, callouts, W, H, cfg.get("caption_style", "bold_pop"), kw,
-                                                show_captions=cfg.get("captions", True),
+                                                show_captions=caption_flags(plan, cfg)["youtube"],
                                                 cta=cfg.get("cta_youtube", ""), duration=tl.duration,
                                                 cards=_cards(by, 0.0, tl.duration, geo, lm, W, H),
                                                 regions=layout_mod.caption_regions(by, lm, geo, 0.0, tl.duration)))
@@ -371,7 +400,7 @@ def render_all(job: Job, cfg: dict, log: Log, progress: Prog) -> dict:
         by = _styled(broll, lm, cfg)
         ass = captions.write(job.path("captions_reel.ass"),
                              captions.build_ass(rw, rc, 1080, 1920, cfg.get("caption_style", "bold_pop"), kw, hook=hook,
-                                                show_captions=cfg.get("captions", True),
+                                                show_captions=caption_flags(plan, cfg)["reel"],
                                                 cta=cfg.get("cta_reel", ""), duration=t1 - t0,
                                                 cards=_cards(by, t0, t1, geo, lm, 1080, 1920)))
         layout = cfg.get("vertical_layout", "face")
@@ -575,8 +604,9 @@ def youtube_description(plan: dict) -> str:
     parts = [m.get("description", "").strip()]
     if m.get("chapters_text"):
         parts.append("Chapters:\n" + m["chapters_text"])
-    credits = sorted({f"{s['source'].title()} - {s.get('credit') or 'stock'}" for s in plan.get("broll", [])
-                      if s.get("status") == "resolved" and s.get("source") in ("pexels", "pixabay", "openverse")})
+    from .broll import online
+    credits = sorted({online.credit_line(s) for s in plan.get("broll", [])
+                      if s.get("status") == "resolved" and s.get("source") in online.SOURCES})
     if credits:
         parts.append("Stock footage: " + ", ".join(credits))
     tags = m.get("hashtags", [])[:3]
@@ -596,13 +626,14 @@ def instagram_caption(plan: dict) -> str:
 def export(job: Job, cfg: dict) -> Path:
     plan = job.plan
     src = job.source
+    origin = Path(plan.get("origin_source") or src)  # joined clips: export next to the first clip
     from ..core.paths import DATA
     if cfg.get("output_dir"):
         base_dir = Path(cfg["output_dir"])
-    elif (DATA / "uploads") in src.parents:  # sent from the phone: put results somewhere you'll find them
+    elif (DATA / "uploads") in origin.parents:  # sent from the phone: put results somewhere you'll find them
         base_dir = Path.home() / "Videos" / "OnDaGo"
     else:
-        base_dir = src.parent
+        base_dir = origin.parent
     out = base_dir / f"{src.stem}_OnDaGo"
     out.mkdir(parents=True, exist_ok=True)
     for k, v in plan.get("outputs", {}).items():
@@ -618,4 +649,11 @@ def export(job: Job, cfg: dict) -> Path:
            f"\n\nINSTAGRAM CAPTION\n{instagram_caption(plan)}\n")
     (out / f"{src.stem}_metadata.txt").write_text(txt, encoding="utf-8")
     (out / f"{src.stem}_metadata.json").write_text(json.dumps(m, indent=2, ensure_ascii=False), encoding="utf-8")
+    from .broll import online
+    used = [s for s in plan.get("broll", []) if s.get("status") == "resolved" and s.get("source") in online.SOURCES]
+    if used:  # proof of licence for every stock / public-domain clip, in case a platform ever asks
+        lines = [f"{s.get('s', 0):7.1f}s  {online.credit_line(s)}\n         {s.get('page', '')}" for s in used]
+        (out / f"{src.stem}_broll_licenses.txt").write_text(
+            "B-ROLL USED IN THIS VIDEO (all free to use commercially; public-domain / CC0 need no credit)\n\n"
+            + "\n".join(lines) + "\n", encoding="utf-8")
     return out

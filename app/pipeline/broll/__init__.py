@@ -73,9 +73,12 @@ class BrollResolver:
         use_lib = self.mode in ("offline", "both") and self.cfg.get("broll_library") and \
             Path(self.cfg["broll_library"]).exists()
         use_online = self.mode in ("online", "both") and online.available(self.cfg)
-        if self.mode in ("online", "both") and not online.has_video_keys(self.cfg):
-            self.log("No Pixabay/Pexels key yet - using free openly-licensed photos. Add a free Pixabay key in "
-                     "Settings for real video clips (pixabay.com/api/docs).")
+        if self.mode in ("online", "both"):
+            if self.cfg.get("broll_license", "free") == "public_domain":
+                self.log("B-roll: public-domain / CC0 only (Wikimedia Commons, NASA, Openverse)")
+            elif not online.has_video_keys(self.cfg):
+                self.log("No Pixabay/Pexels key yet - using public-domain videos and CC0 photos. Add a free Pixabay "
+                         "key in Settings for a lot more stock video (pixabay.com/api/docs).")
 
         # 1) local library (GPU: SigLIP, small)
         if use_lib:
@@ -134,7 +137,7 @@ class BrollResolver:
 
         # download chosen online clips
         for s in todo:
-            if s["status"] == "resolved" and s["source"] in ("pexels", "pixabay", "openverse") and not s.get("file"):
+            if s["status"] == "resolved" and s["source"] in online.SOURCES and not s.get("file"):
                 try:
                     s["file"] = online.download_video(s["_chosen"])
                 except Exception as e:  # noqa: BLE001
@@ -186,7 +189,7 @@ class BrollResolver:
             elif c["source"] == "library":
                 good, rank = c["score"] >= th, 5 + c["score"]
             else:
-                good, rank = True, 4.0  # no vision model available: trust API relevance
+                good, rank = True, online.RANK.get(c["source"], 4.0)  # no vision model: trust API relevance
             if good:
                 ok.append((rank, c))
         return max(ok, key=lambda x: x[0])[1] if ok else None
@@ -194,8 +197,9 @@ class BrollResolver:
     def _apply(self, s: dict, c: dict) -> None:
         s.update({"status": "resolved", "source": c["source"], "kind": c["kind"], "preview": c.get("preview", ""),
                   "file_start": c.get("file_start", 0.0), "score": c.get("vlm", c.get("score", 0)),
-                  "file": c.get("file", ""), "credit": c.get("author", ""), "page": c.get("page", "")})
-        if c["source"] in ("pexels", "pixabay", "openverse"):
+                  "file": c.get("file", ""), "credit": c.get("author", ""), "page": c.get("page", ""),
+                  "license": c.get("license", "")})
+        if c["source"] in online.SOURCES:
             s["file"] = ""
             s["_chosen"] = c
 

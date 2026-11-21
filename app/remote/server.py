@@ -64,7 +64,8 @@ OPTION_KEYS = ["language", "remove_fillers", "remove_silences", "remove_retakes"
                "progress_bar", "smooth_zoom", "sfx", "color_grade", "music", "output_youtube", "output_reel",
                "reel_mode", "review_before_render", "doodles", "doodle_density", "doodle_outline", "doodle_ai",
                "callout_doodles", "broll_layout", "max_pause", "preset", "vox_graphics", "vox_density",
-               "text_behind", "screen_mode"]
+               "text_behind", "screen_mode", "remove_false_starts", "broll_license", "make",
+               "clips_count", "clips_vertical", "clips_captions"]
 
 
 def _safe_job(name: str) -> Job:
@@ -315,6 +316,8 @@ def job_summary(job: Job) -> dict:
             "created": p.get("created", 0), "thumb": thumb, "need_broll": need,
             "duration": p.get("media", {}).get("duration", 0), "edit_duration": p.get("edit_duration", 0),
             "outputs": sorted(p.get("outputs", {})), "published": p.get("published", {}),
+            "mode": p.get("mode") or p.get("make") or "edit",
+            "n_clips": sum(1 for c in p.get("clips", []) if c.get("enabled", True) and c.get("file")),
             "task": t.public() if t else None}
 
 
@@ -328,7 +331,7 @@ def job_detail(job: Job) -> dict:
                   "preview": _media_url(job, c.get("preview"), "cand", f"{s['id']}/{i}")}
                  for i, c in enumerate(s.get("candidates", [])[:8])]
         slots.append({k: s.get(k) for k in ("id", "s", "e", "line", "description", "shot_suggestion", "queries",
-                                             "card_text", "status", "source", "kind", "credit")} |
+                                             "card_text", "status", "source", "kind", "credit", "license")} |
                      {"preview": _media_url(job, s.get("preview"), "slot", s["id"]), "candidates": cands})
     m = p.get("metadata", {})
     th = p.get("thumbnails", {})
@@ -353,6 +356,17 @@ def job_detail(job: Job) -> dict:
                      "tags": m.get("tags", []), "instagram_caption": runner.instagram_caption(p) if p.get(
                          "metadata") else "", "publish_at": m.get("publish_at", "")},
         "outputs_detail": outs, "export_dir": p.get("export_dir", ""), "reel_range": p.get("reel_range"),
+        "captions": runner.caption_flags(p, settings.load()),
+        "parts": p.get("parts", []),
+        "clips": [{"i": i, "s": c["s"], "e": c["e"], "score": c.get("score", 0), "title": c.get("title", ""),
+                   "hook": c.get("hook", ""), "reason": c.get("reason", ""), "enabled": c.get("enabled", True),
+                   "weak": bool(c.get("weak")), "extra": bool(c.get("extra")),
+                   "thumb": _media_url(job, c.get("thumb"), "clipthumb", i),
+                   "url": _media_url(job, c.get("file"), "clip", f"{i}/0"),
+                   "vurl": _media_url(job, c.get("vfile"), "clip", f"{i}/1"),
+                   "size": Path(c["file"]).stat().st_size if c.get("file") and Path(c["file"]).exists() else 0,
+                   "vsize": Path(c["vfile"]).stat().st_size if c.get("vfile") and Path(c["vfile"]).exists() else 0}
+                  for i, c in enumerate(p.get("clips", []))],
         "log": list(MANAGER.for_job(job.name).log)[-60:] if MANAGER.for_job(job.name) else [],
     })
     return d
@@ -771,27 +785,66 @@ def create_app(server: RemoteServer) -> FastAPI:
         from .. import actions
         b = await req.json()
         src = b.get("source", {})
-        if src.get("upload"):
-            path = _uploaded(str(src["upload"]))
-        else:
+
+        def laptop_file(it: dict) -> Path:
             roots = _folders(settings.load())
-            r = int(src.get("root", -1))
+            r = int(it.get("root", -1))
             if not 0 <= r < len(roots):
                 raise HTTPException(400, "pick a video")
-            path = roots[r] / str(src.get("path", ""))
-            if not _inside(path, [roots[r]]) or not path.is_file() or path.suffix.lower() not in VIDEO_EXT:
+            f = roots[r] / str(it.get("path", ""))
+            if not _inside(f, [roots[r]]) or not f.is_file() or f.suffix.lower() not in VIDEO_EXT:
                 raise HTTPException(400, "not a video")
+            return f
+
+        # one video, or several clips joined in order: {"uploads": [id, ...]} / {"items": [{root, path}, ...]}
+        if src.get("uploads"):
+            paths = [_uploaded(str(u)) for u in list(src["uploads"])[:50]]
+        elif src.get("items"):
+            paths = [laptop_file(it) for it in list(src["items"])[:50]]
+        elif src.get("upload"):
+            paths = [_uploaded(str(src["upload"]))]
+        else:
+            paths = [laptop_file(src)]
+        path = paths[0]
         opts = {k: v for k, v in (b.get("options") or {}).items() if k in OPTION_KEYS}
         if b.get("save_defaults"):
             settings.update(**opts)
         cfg = {**settings.load(), **opts}
-        if not (cfg.get("output_youtube") or cfg.get("output_reel")):
+        if cfg.get("make") != "clips" and not (cfg.get("output_youtube") or cfg.get("output_reel")):
             raise HTTPException(400, "Pick at least one output.")
-        job = Job.create(path)
+        job = Job.create(paths if len(paths) > 1 else path, make=cfg.get("make", "edit"))
         job.plan["remote_options"] = opts
         job.save()
-        _submit(job, "Auto-edit", actions.full_auto, cfg)
+        _submit(job, "Find clips" if cfg.get("make") == "clips" else "Auto-edit", actions.full_auto, cfg)
         return job_summary(job)
+
+    @app.patch("/api/jobs/{name}/clips/{i}", dependencies=[Depends(authed)])
+    async def job_clip(name: str, i: int, req: Request):
+        job = _safe_job(name)
+        cs = job.plan.get("clips", [])
+        if not 0 <= i < len(cs):
+            raise HTTPException(404)
+        b = await _json(req)
+        c = cs[i]
+        if "enabled" in b:
+            c["enabled"] = bool(b["enabled"])
+        if isinstance(b.get("title"), str) and b["title"].strip() != c.get("title"):
+            c["title"] = b["title"].strip()[:80]
+            c["file"] = c["vfile"] = ""
+        dur = job.plan.get("media", {}).get("duration", 1e9)
+        for k in ("s", "e"):
+            if k in b:
+                try:
+                    v = float(b[k])
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "bad time")
+                if 0 <= v <= dur and v != c[k]:
+                    c[k] = round(v, 2)
+                    c["file"] = c["vfile"] = ""
+        if c["e"] - c["s"] < 3:
+            c["e"] = min(dur, c["s"] + 3)
+        job.save()
+        return job_detail(job)
 
     @app.get("/api/jobs/{name}", dependencies=[Depends(authed)])
     def job_get(name: str):
@@ -905,6 +958,19 @@ def create_app(server: RemoteServer) -> FastAPI:
         if not o:
             raise HTTPException(404)
         o["enabled"] = bool(b.get("enabled", True))
+        job.save()
+        return job_detail(job)
+
+    @app.patch("/api/jobs/{name}/captions", dependencies=[Depends(authed)])
+    async def job_captions(name: str, req: Request):
+        from ..pipeline import runner
+        job = _safe_job(name)
+        b = await _json(req)
+        f = runner.caption_flags(job.plan, settings.load())
+        for k in ("youtube", "reel"):
+            if k in b:
+                f[k] = bool(b[k])
+        job.plan["captions"] = f
         job.save()
         return job_detail(job)
 
@@ -1045,6 +1111,26 @@ def create_app(server: RemoteServer) -> FastAPI:
         if not 0 <= i < len(opts):
             raise HTTPException(404)
         return FileResponse(_file(opts[i].get("path")), headers={"Cache-Control": "private, max-age=86400"})
+
+    @app.get("/media/{name}/clip/{i}/{v}", dependencies=[Depends(authed)])
+    def m_clip(name: str, i: int, v: int, dl: int = 0):
+        job = _safe_job(name)
+        cs = job.plan.get("clips", [])
+        if not 0 <= i < len(cs):
+            raise HTTPException(404)
+        f = _file(cs[i].get("vfile" if v else "file"))
+        headers = {"Cache-Control": "private, max-age=600"}
+        if dl:
+            headers["Content-Disposition"] = f'attachment; filename="{f.name}"'
+        return FileResponse(f, media_type="video/mp4", headers=headers)
+
+    @app.get("/media/{name}/clipthumb/{i}", dependencies=[Depends(authed)])
+    def m_clipthumb(name: str, i: int):
+        job = _safe_job(name)
+        cs = job.plan.get("clips", [])
+        if not 0 <= i < len(cs):
+            raise HTTPException(404)
+        return FileResponse(_file(cs[i].get("thumb")), headers={"Cache-Control": "private, max-age=86400"})
 
     @app.get("/media/{name}/cover", dependencies=[Depends(authed)])
     def m_cover(name: str):

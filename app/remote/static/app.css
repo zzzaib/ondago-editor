@@ -230,3 +230,4 @@ body.nonav #toast { bottom: calc(96px + var(--safe-b)); }
 .steps .st.now i { border-color: var(--accent); color: #fff; box-shadow: 0 0 0 4px rgba(124, 92, 255, .22); animation: pulse 1.6s infinite; }
 .steps .st.now { color: var(--text); font-weight: 700; }
 .steps .st span { line-height: 1.2; }
+.card.off { opacity: .62; }

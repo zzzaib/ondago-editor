@@ -16,6 +16,7 @@
   "max_pause": 0.45,
   "keep_pause": 0.18,
   "remove_retakes": true,
+  "remove_false_starts": true,
 
   "captions": true,
   "caption_style": "bold_pop",
@@ -51,6 +52,8 @@
   "broll_density": "medium",
   "broll_verify": true,
   "broll_keyless": true,
+  "broll_license": "free",
+  "broll_public_domain_video": true,
   "broll_missing_action": "auto",
   "broll_library_threshold": 0.05,
   "pexels_key": "",
@@ -75,6 +78,12 @@
   "thumbnail_vlm_pick": true,
 
   "review_before_render": false,
+  "clips_count": 6,
+  "clips_min_seconds": 15,
+  "clips_max_seconds": 60,
+  "clips_min_score": 6,
+  "clips_vertical": "blur",
+  "clips_captions": true,
   "output_dir": "",
   "encoder": "auto",
 

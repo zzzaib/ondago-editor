@@ -1,3 +1,43 @@
+## OnDaGo Editor v2.3.0: best clips from streams, unfinished sentences, multi-clip edits
+
+**✂️ Best clips from long videos and game streams**
+- New "Make: The best clips" (desktop) / "✂️ Best clips" (phone). Drop a stream VOD (GTA, Valorant, anything),
+  gameplay or a long recording and get the moments worth posting.
+- It reads the whole video: parts that get much louder than the minute around them (shouting, explosions),
+  on-screen action, and reactions in the speech ("no way", "let's go", "oh my god", "bhai kya"...). Motion is read
+  from keyframes, so even a 3-hour stream is quick.
+- Each moment gets its build-up and the reaction, snapped to sentence boundaries (never mid-word). The local
+  editor model rates every candidate 0-10 "worth a Reel?" and writes a title and a hook line.
+- The best non-overlapping clips above your bar (5+, 6+ or 7+) are cut in the SAME resolution and frame rate as
+  the source (no bitrate cap for 1440p / 4K), plus a 9:16 Reel version (blurred background or centre crop) with
+  captions and the hook on top. If nothing clears the bar you still get the two best, marked as below it.
+- Review / phone: every clip with its score and reason, plus runners-up. Tick, retitle or trim, then Re-cut;
+  only changed clips are cut again. Exported to "<video>_OnDaGo_clips" with clips.txt (times, titles, hooks).
+
+**🗣️ Unfinished sentences and false starts are cut**
+- "so what we need to... so the main thing is" keeps only the finished version. Also stutters ("the the"),
+  cut-off words ("basi-") and clauses you abandon ("the reason is because the... okay, look").
+- The editor model points out the ones that need judgement; every pick is checked against the real words and
+  timings first. Parallel phrases ("you can do this, you can do that") are kept. Works for Hinglish too.
+- Cuts are word-exact, so the restart sounds natural. Each one is listed in Review > Cuts ("false start") and can
+  be brought back. Switch: Clean-up > "Remove unfinished sentences / false starts" (on by default).
+
+**🎞️ Several clips in one edit**
+- Pick or drop several clips (desktop: multi-select, drag to reorder, "+ Add clips"; phone: choose several
+  videos or tap several on the laptop). They're joined in that order before editing.
+- Clips from the same camera are joined instantly without re-encoding; mixed clips (phone + webcam, portrait +
+  landscape, 30 + 60 fps) are matched to the first clip's size and frame rate, letterboxed, never stretched.
+
+**💬 Captions on/off**
+- A "Captions" toggle right next to YouTube / Reel when you start, and per output later in Review (desktop) and
+  on the Watch tab (phone). Switch and re-render: nothing is analysed again.
+
+**🎬 Copyright-safe B-roll videos, no key needed**
+- Without a key you now get real public-domain / CC0 videos from Wikimedia Commons and NASA (before: photos
+  only). Openverse photos are now CC0 / public domain only. Pixabay / Pexels keys still add more stock video.
+- New "Licence: Public domain / CC0 only" option. Every clip's licence and link is saved in
+  "<video>_broll_licenses.txt" next to the export and credited in the YouTube description.
+
 ## OnDaGo Editor v2.2.0: titles behind you, real tutorial editing, faster phone uploads
 
 **🎬 Big titles behind you**

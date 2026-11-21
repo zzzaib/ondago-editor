@@ -41,6 +41,18 @@ def pix(path: str, w: int, h: int) -> QPixmap | None:
     return None if p.isNull() else p.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
 
 
+def _parse_time(txt: str) -> float | None:
+    """'1:02:03', '12:30', '754.5' -> seconds."""
+    try:
+        parts = [float(x) for x in txt.strip().split(":")]
+    except ValueError:
+        return None
+    t = 0.0
+    for x in parts:
+        t = t * 60 + x
+    return t
+
+
 # ===================================================================== Player
 class Player(QWidget):
     def __init__(self):
@@ -161,7 +173,7 @@ class SlotCard(QFrame):
         t = QLabel(f"<b>{fmt_time(slot['s'])}</b>")
         src_label = (f"text card: {slot.get('card_text', '')}" if slot.get("kind") == "graphic" else
                      f"explainer {slot.get('vox', {}).get('kind', 'graphic')}" if slot.get("kind") == "vox" else
-                     slot.get("source", ""))
+                     slot.get("source", "") + (f" · {slot['license']}" if slot.get("license") else ""))
         badge = QLabel({"resolved": f"Ready - {src_label}", "needs_input": "Needs your input",
                         "skipped": "Skipped", "pending": "Pending"}.get(slot["status"], slot["status"]))
         badge.setObjectName({"resolved": "badgeOk", "needs_input": "badgeWarn"}.get(slot["status"], "badgeSkip"))
@@ -256,6 +268,13 @@ class ReviewTab(QWidget):
         self.b_yt.clicked.connect(lambda: self.upload("youtube"))
         self.b_ig = QPushButton("Upload to Instagram")
         self.b_ig.clicked.connect(lambda: self.upload("instagram"))
+        self.cc = {}
+        for k, text in (("youtube", "💬 Captions: YouTube"), ("reel", "💬 Captions: Reel")):
+            c = QCheckBox(text)
+            c.setToolTip("Turn burned-in captions on/off for this output, then press Render (no re-analysis).")
+            c.toggled.connect(lambda on, k=k: self._captions(k, on))
+            top.addWidget(c)
+            self.cc[k] = c
         for b in (self.b_render, self.b_folder, self.b_yt, self.b_ig):
             top.addWidget(b)
         root.addLayout(top)
@@ -397,9 +416,39 @@ class ReviewTab(QWidget):
         sv.clicked.connect(self.save_publish)
         pf.addRow(sv)
         self.tabs.addTab(pw, "Publish")
+
+        # --- Clips (best-clips mode)
+        clw = QWidget()
+        cll = QVBoxLayout(clw)
+        hint = QLabel("Tick the clips you want, fix a title or the start / end time (m:ss), then press Re-cut clips. "
+                      "Unticked rows are runners-up you can add. Double-click a row to watch it.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        cll.addWidget(hint)
+        self.clips = QTableWidget(0, 7)
+        self.clips.setHorizontalHeaderLabels(["Keep", "Start", "End", "Length", "Score", "Title", "Why"])
+        for col in range(5):
+            self.clips.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.clips.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.clips.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
+        self.clips.itemChanged.connect(self._clip_changed)
+        self.clips.cellDoubleClicked.connect(self._clip_play)
+        cll.addWidget(self.clips)
+        self.tabs.addTab(clw, "Clips")
+        self.CLIPS_TAB = self.tabs.count() - 1
         self._set_enabled(False)
 
     # ----------------------------------------------------------------- load
+    def _captions(self, k: str, on: bool):
+        if not self.job:
+            return
+        f = runner.caption_flags(self.job.plan, settings_mod.load())
+        f[k] = on
+        self.job.plan["captions"] = f
+        self.job.save()
+        self.status.setText(f"Captions {'on' if on else 'off'} for the {'YouTube video' if k == 'youtube' else 'Reel'}"
+                            f" - press Render to apply.")
+
     def _set_enabled(self, on: bool):
         for b in (self.b_render, self.b_folder, self.b_yt, self.b_ig):
             b.setEnabled(on)
@@ -412,12 +461,38 @@ class ReviewTab(QWidget):
         outs = p.get("outputs", {})
         self.player.set_sources({"YouTube edit": outs.get("youtube", ""), "Reel": outs.get("reel", ""),
                                  "Raw video": p.get("source", "")})
+        clips_mode = p.get("mode") == "clips"
+        for i in range(self.tabs.count()):
+            self.tabs.setTabVisible(i, (i == self.CLIPS_TAB) == clips_mode)
+        for c in self.cc.values():
+            c.setVisible(not clips_mode)
+        self.b_render.setText("Re-cut clips" if clips_mode else "Render")
+        if clips_mode:
+            srcs = {}
+            for c in p.get("clips", []):
+                if c.get("enabled", True) and c.get("file"):
+                    srcs[f"Clip {c['id'] + 1}: {c.get('title', '')}"] = c["file"]
+                    if c.get("vfile"):
+                        srcs[f"Clip {c['id'] + 1}: Reel 9:16"] = c["vfile"]
+            srcs["Raw video"] = p.get("source", "")
+            self.player.set_sources(srcs)
+            self.refresh_clips()
+            self.tabs.setCurrentIndex(self.CLIPS_TAB)
+            self.b_yt.setEnabled(False)
+            self.b_ig.setEnabled(False)
+            self.b_folder.setEnabled(bool(p.get("export_dir")))
+            return
         self.refresh_broll()
         self.refresh_cuts()
         self.refresh_text()
         self.refresh_doodles()
         self.refresh_thumbs()
         self.refresh_publish()
+        flags = runner.caption_flags(p, settings_mod.load())
+        for k, c in self.cc.items():
+            c.blockSignals(True)
+            c.setChecked(flags[k])
+            c.blockSignals(False)
         self.b_yt.setEnabled(bool(outs.get("youtube")))
         self.b_ig.setEnabled(bool(outs.get("reel")))
         self.b_folder.setEnabled(bool(p.get("export_dir")))
@@ -454,7 +529,7 @@ class ReviewTab(QWidget):
             it.setCheckState(Qt.Checked if c.get("enabled", True) else Qt.Unchecked)
             self.cuts.setItem(r, 0, it)
             for col, val in enumerate([fmt_time(c["s"]) + f".{int(c['s'] * 10) % 10}", f"{c['e'] - c['s']:.1f}s",
-                                       c["kind"], c.get("text", "")], start=1):
+                                       c["kind"].replace("_", " "), c.get("text", "")], start=1):
                 x = QTableWidgetItem(val)
                 x.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.cuts.setItem(r, col, x)
@@ -462,6 +537,57 @@ class ReviewTab(QWidget):
                     for c in cuts if c.get("enabled", True))
         self.tabs.setTabText(1, f"Cuts ({len(cuts)}, -{total:.0f}s)")
         self.cuts.blockSignals(False)
+
+    def refresh_clips(self):
+        self.clips.blockSignals(True)
+        cs = self.job.plan.get("clips", [])
+        self.clips.setRowCount(len(cs))
+        for r, c in enumerate(cs):
+            it = QTableWidgetItem()
+            it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            it.setCheckState(Qt.Checked if c.get("enabled", True) else Qt.Unchecked)
+            self.clips.setItem(r, 0, it)
+            score = f"{c.get('score', 0):.1f}" + (" ⚠" if c.get("weak") else "")
+            vals = [(fmt_time(c["s"]), True), (fmt_time(c["e"]), True), (f"{c['e'] - c['s']:.0f}s", False),
+                    (score, False), (c.get("title", ""), True), (c.get("reason", ""), False)]
+            for col, (val, editable) in enumerate(vals, start=1):
+                x = QTableWidgetItem(val)
+                x.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | (Qt.ItemIsEditable if editable else Qt.NoItemFlags))
+                if col == 6:
+                    x.setToolTip(f"Hook: {c.get('hook', '')}\n{c.get('reason', '')}")
+                self.clips.setItem(r, col, x)
+        n = sum(1 for c in cs if c.get("enabled", True))
+        self.tabs.setTabText(self.CLIPS_TAB, f"Clips ({n})")
+        self.clips.blockSignals(False)
+
+    def _clip_changed(self, it: QTableWidgetItem):
+        c = self.job.plan["clips"][it.row()]
+        col = it.column()
+        if col == 0:
+            c["enabled"] = it.checkState() == Qt.Checked
+        elif col in (1, 2):
+            t = _parse_time(it.text())
+            dur = self.job.plan.get("media", {}).get("duration", 1e9)
+            if t is not None and 0 <= t <= dur:
+                c["s" if col == 1 else "e"] = round(t, 2)
+                if c["e"] - c["s"] < 3:
+                    c["e"] = min(dur, c["s"] + 3)
+                c["file"] = c["vfile"] = ""  # re-cut on Render
+        elif col == 5:
+            c["title"] = it.text().strip()[:80]
+            c["file"] = c["vfile"] = ""
+        self.job.save()
+        self.refresh_clips()
+        self.status.setText("Changed - press Re-cut clips to apply.")
+
+    def _clip_play(self, r: int, _c: int):
+        c = self.job.plan["clips"][r]
+        key = f"Clip {c['id'] + 1}: {c.get('title', '')}"
+        if key in self.player.paths:
+            self.player.src.setCurrentText(key)
+            self.player.player and self.player.player.play()
+        else:
+            self.player.seek_source(c["s"] + 1.0)
 
     def refresh_text(self):
         self.callouts.blockSignals(True)
@@ -738,7 +864,7 @@ class ReviewTab(QWidget):
         self.save_publish()
         self.player.release()
         self.run(actions.render, after=lambda _: (self.load(self.job),
-                                                  self.status.setText("Rendered! Files are in the output folder."),
+                                                  self.status.setText("Done! Files are in the output folder."),
                                                   self.win.create.refresh_recent()))
 
     def regen_thumbs(self):

@@ -268,6 +268,7 @@ function viewHome() {
 // ------------------------------------------------------------------ new edit
 const OPT_UI = [
   ["Clean-up", [["remove_fillers", "Remove um / uh"], ["remove_silences", "Remove silences"], ["remove_retakes", "Remove retakes"],
+    ["remove_false_starts", "Remove unfinished sentences", null, "False starts like “so what we need to… so the main thing is”"],
     ["screen_mode", "Screen recording", [["auto", "Auto-detect"], ["on", "Always"], ["off", "Never"]]]]],
   ["Look & feel", [["_captions", "Captions", [["bold_pop", "Bold pop"], ["clean", "Clean box"], ["minimal", "Minimal"], ["off", "Off"]]],
     ["caption_script", "Caption script", [["auto", "Auto"], ["hinglish", "Hinglish (Roman)"], ["native", "Native script"]]],
@@ -284,7 +285,8 @@ const OPT_UI = [
     ["vox_density", "How many", [["low", "A few"], ["medium", "Some"], ["high", "Lots"]]]]],
   ["B-roll", [["broll_mode", "B-roll", [["both", "Library + online"], ["offline", "Offline only"], ["online", "Online only"], ["off", "None"]]],
     ["broll_missing_action", "If nothing fits", [["auto", "Decide for me"], ["ask", "Ask me"], ["card", "Text card"], ["ai", "AI image"], ["skip", "Skip"]]],
-    ["broll_layout", "Layout", [["auto", "Auto (split-screen + full)"], ["split", "Split-screen"], ["full", "Full screen"]]]]],
+    ["broll_layout", "Layout", [["auto", "Auto (split-screen + full)"], ["split", "Split-screen"], ["full", "Full screen"]]],
+    ["broll_license", "Licence", [["free", "Free stock + public domain"], ["public_domain", "Public domain / CC0 only"]], "Only copyright-free clips; every clip's licence is saved with the export"]]],
   ["More", [["review_before_render", "Let me review before rendering"],
     ["rotation", "Orientation", [["auto", "Auto-fix"], ["0", "As recorded"], ["90", "Rotate right"], ["270", "Rotate left"], ["180", "Upside down"]]],
     ["language", "Language", [["auto", "Auto"], ["hinglish", "Hinglish"], ["en", "English"], ["hi", "Hindi"], ["ur", "Urdu"], ["es", "Spanish"], ["de", "German"], ["fr", "French"]]]]],
@@ -333,12 +335,24 @@ function outputChips() {
     o[k] = !o[k]; e.currentTarget.classList.toggle("on", !!o[k]);
     const rl = $("#reellen"); if (rl) rl.classList.toggle("hidden", !o.output_reel);
   } }, h("span", { class: "tick" }, "✓"), label);
-  return h("div", {}, h("div", { class: "row wrap", style: "gap:8px" }, chip("output_youtube", "▶ YouTube 16:9"), chip("output_reel", "📱 Reel 9:16")),
+  return h("div", {}, h("div", { class: "row wrap", style: "gap:8px" }, chip("output_youtube", "▶ YouTube 16:9"), chip("output_reel", "📱 Reel 9:16"),
+      chip("captions", "💬 Captions")),
     h("div", { id: "reellen", class: "opt" + (o.output_reel ? "" : " hidden"), style: "border:none;padding-bottom:0" },
       h("div", { class: "lbl" }, "Reel length"),
       sel(String(o.reel_mode), [["auto", "Full if under 3 min"], ["highlight", "Best highlight"], ["full", "Full video"]], v => { o.reel_mode = v; })));
 }
 
+function clipOptions() {
+  const o = S.opts;
+  const row = (label, k, choices, hint) => h("div", { class: "opt" }, h("div", { class: "lbl" }, label, hint ? h("small", {}, hint) : null),
+    sel(String(o[k] ?? choices[0][0]), choices, v => { o[k] = /^\d+$/.test(v) ? Number(v) : v; }));
+  if (o.clips_count === undefined || o.clips_count === null) o.clips_count = 6;
+  return h("div", {},
+    h("p", { class: "small muted", style: "margin-top:0" }, "For streams, gameplay and long videos: OnDaGo finds the moments worth posting (big reactions, loud action, great lines), rates each one and cuts it in your video's resolution - plus a 9:16 Reel version with captions."),
+    row("How many", "clips_count", [["3", "Up to 3"], ["6", "Up to 6"], ["10", "Up to 10"], ["15", "Up to 15"]]),
+    row("Reel version", "clips_vertical", [["blur", "9:16, blurred background"], ["crop", "9:16, centre crop"], ["none", "Original size only"]]),
+    h("div", { class: "opt" }, h("div", { class: "lbl" }, "Captions on the Reel versions"), sw(o.captions, v => { o.captions = v; })));
+}
 let newScroll = 0;
 function rerenderNew() { newScroll = window.scrollY; viewNew().then(v => { $("#app").replaceChildren(v); window.scrollTo(0, newScroll); }); }
 async function viewNew() {
@@ -349,16 +363,25 @@ async function viewNew() {
     h("button", { class: S.src === "laptop" ? "on" : "", onclick: () => { S.src = "laptop"; S.pick = null; rerenderNew(); } }, "💻 On the laptop"));
   let picker;
   if (S.src === "phone") {
-    const inp = h("input", { type: "file", accept: "video/*", class: "hidden" });
-    inp.addEventListener("change", () => { if (inp.files[0]) { S.pick = { file: inp.files[0] }; rerenderNew(); } });
-    const f = S.pick && S.pick.file;
-    picker = h("div", { class: "drop", onclick: () => inp.click() }, inp,
-      f ? h("div", {}, h("div", { class: "big" }, "🎞️"), h("b", {}, f.name), h("div", { class: "muted small" }, mb(f.size) + " · tap to change"))
-        : h("div", {}, h("div", { class: "big" }, "⬆️"), h("b", {}, "Choose a video"), h("div", { class: "muted small" }, "It uploads to your laptop, then gets edited there.")));
+    const inp = h("input", { type: "file", accept: "video/*", multiple: true, class: "hidden" });
+    const more = h("input", { type: "file", accept: "video/*", multiple: true, class: "hidden" });
+    inp.addEventListener("change", () => { if (inp.files.length) { S.pick = { files: [...inp.files] }; rerenderNew(); } });
+    more.addEventListener("change", () => { if (more.files.length && S.pick && S.pick.files) { S.pick.files.push(...more.files); rerenderNew(); } });
+    const fs = (S.pick && S.pick.files) || [];
+    const tot = fs.reduce((a, f) => a + f.size, 0);
+    picker = h("div", {}, h("div", { class: "drop", onclick: () => inp.click() }, inp,
+      fs.length === 1 ? h("div", {}, h("div", { class: "big" }, "🎞️"), h("b", {}, fs[0].name), h("div", { class: "muted small" }, mb(fs[0].size) + " · tap to change"))
+        : fs.length ? h("div", {}, h("div", { class: "big" }, "🎞️"), h("b", {}, `${fs.length} clips · joined in this order`), h("div", { class: "muted small" }, mb(tot) + " · tap to choose again"))
+        : h("div", {}, h("div", { class: "big" }, "⬆️"), h("b", {}, "Choose a video"), h("div", { class: "muted small" }, "Or several clips - they're joined into one edit. They upload to your laptop, then get edited there."))),
+      fs.length ? h("div", { class: "card filelist", style: "margin-top:8px" }, more,
+        fs.length > 1 ? fs.map((f, i) => h("div", { class: "it" }, h("span", { class: "emoji" }, i + 1), h("div", { class: "grow ell" }, f.name),
+          i ? h("button", { class: "btn sm ghost", onclick: () => { [fs[i - 1], fs[i]] = [fs[i], fs[i - 1]]; rerenderNew(); } }, "↑") : null,
+          h("button", { class: "btn sm ghost", onclick: () => { fs.splice(i, 1); if (!fs.length) S.pick = null; rerenderNew(); } }, "✕"))) : null,
+        h("button", { class: "btn sm", onclick: () => more.click() }, "＋ Add clips")) : null);
   } else {
     picker = await laptopBrowser();
   }
-  const startBtn = h("button", { class: "btn primary big", id: "startbtn", onclick: startEdit }, "✨  Edit my video");
+  const startBtn = h("button", { class: "btn primary big", id: "startbtn", onclick: startEdit }, S.opts.make === "clips" ? "✂️  Find my best clips" : "✨  Edit my video");
   const save = h("input", { type: "checkbox", id: "savedef" });
   const cur = presetOf(S.opts);
   return h("div", {}, h("h1", {}, "New edit"),
@@ -368,7 +391,10 @@ async function viewNew() {
       h("span", { class: "chip", id: "presetstate", style: cur === "custom" ? "" : "display:none" }, "Custom")),
     presetGrid(),
     h("div", { class: "step" }, h("span", { class: "num" }, "3"), "What to make"),
-    h("div", { class: "card" }, outputChips()),
+    h("div", { class: "seg", style: "margin-bottom:10px" },
+      h("button", { class: S.opts.make !== "clips" ? "on" : "", onclick: () => { S.opts.make = "edit"; rerenderNew(); } }, "✨ Edited video"),
+      h("button", { class: S.opts.make === "clips" ? "on" : "", onclick: () => { S.opts.make = "clips"; rerenderNew(); } }, "✂️ Best clips")),
+    h("div", { class: "card" }, S.opts.make === "clips" ? clipOptions() : outputChips()),
     h("button", { class: "advbtn" + (S.adv ? " open" : ""), onclick: () => { S.adv = !S.adv; rerenderNew(); } },
       h("span", {}, "⚙️  Advanced options"), h("span", { class: "car" }, "›")),
     S.adv ? h("div", { class: "adv" }, h("p", { class: "small muted", style: "margin:0 2px 10px" },
@@ -397,16 +423,24 @@ async function laptopBrowser() {
           h("span", { class: "emoji" }, "📁"), h("div", { class: "grow ell" }, x.name), h("span", { class: "muted" }, "›"))),
         d.files.map(x => {
           const rel = (d.path ? d.path + "/" : "") + x.name;
-          const on = S.pick && S.pick.root === root && S.pick.path === rel;
-          return h("div", { class: "it" + (on ? " sel" : ""), onclick: () => { S.pick = { root, path: rel, name: x.name }; load(root, d.path); } },
-            h("span", { class: "emoji" }, on ? "✅" : "🎞️"), h("div", { class: "grow" }, h("div", { class: "ell" }, x.name),
+          const items = (S.pick && S.pick.items) || [];
+          const k = items.findIndex(it => it.root === root && it.path === rel);
+          const on = k >= 0;
+          return h("div", { class: "it" + (on ? " sel" : ""), onclick: () => {
+              if (on) items.splice(k, 1); else items.push({ root, path: rel, name: x.name });
+              S.pick = items.length ? { items } : null; load(root, d.path);
+              const c = $("#lapcount"); if (c) c.textContent = items.length > 1 ? `${items.length} clips picked - joined in the order you tapped them` : "";
+            } },
+            h("span", { class: "emoji" }, on ? (items.length > 1 ? String(k + 1) : "✅") : "🎞️"), h("div", { class: "grow" }, h("div", { class: "ell" }, x.name),
               h("div", { class: "small muted" }, mb(x.size) + " · " + new Date(x.mtime * 1000).toLocaleDateString())));
         }),
         !d.dirs.length && !d.files.length ? h("p", { class: "muted" }, "No videos here.") : null);
     } catch (e) { toast(e.message, true); }
   };
-  if (S.browse && S.pick && S.pick.root !== undefined) load(S.browse.root, S.browse.path); else load();
-  return box;
+  if (S.browse && S.pick && S.pick.items) load(S.browse.root, S.browse.path); else load();
+  const n = S.pick && S.pick.items ? S.pick.items.length : 0;
+  return h("div", {}, box, h("p", { class: "small muted", id: "lapcount", style: "margin:6px 2px 0" },
+    n > 1 ? `${n} clips picked - joined in the order you tapped them` : "Tap one video, or several clips to join them."));
 }
 
 // ------------------------------------------------------------------ uploads
@@ -595,13 +629,13 @@ async function uploadFile(file, onprog) {
 async function startEdit() {
   if (!S.pick) { toast("Pick a video first", true); return; }
   const o = S.opts;
-  if (!o.output_youtube && !o.output_reel) { toast("Pick at least one output", true); return; }
+  if (o.make !== "clips" && !o.output_youtube && !o.output_reel) { toast("Pick at least one output", true); return; }
   const btn = $("#startbtn"); btn.disabled = true;
   const opts = {}; for (const [k, v] of Object.entries(o)) opts[k] = v;
   if (!(S.status && S.status.ai_images)) opts.doodle_ai = false;
   try {
     let source;
-    if (S.pick.file) {
+    if (S.pick.files) {
       keepAwake(true);  // must start inside the tap, or iPhone won't allow it
       const box = $("#upl"); const bar = h("i"); const pct = h("b", {}, "0%");
       const msg = h("div", { class: "small muted", style: "margin-top:6px" }, "Starting upload…");
@@ -609,13 +643,21 @@ async function startEdit() {
         h("div", { class: "bar", style: "margin-top:10px" }, bar), msg,
         h("p", { class: "small muted" }, "Keep OnDaGo open on screen until this finishes: an iPhone pauses uploads when you switch apps or lock the phone. It continues by itself when you come back, and if you close it, tap Start again - it resumes where it left off.")));
       box.scrollIntoView({ behavior: "smooth", block: "center" });
-      let id;
-      try { id = await uploadFile(S.pick.file, (p, m) => { bar.style.width = (p * 100).toFixed(1) + "%"; pct.textContent = Math.floor(p * 100) + "%"; msg.textContent = m; }); }
-      finally { keepAwake(false); }
-      source = { upload: id };
-    } else source = { root: S.pick.root, path: S.pick.path };
+      const fs = S.pick.files, ids = [];
+      const total = fs.reduce((a, f) => a + f.size, 0);
+      let before = 0;
+      try {
+        for (let i = 0; i < fs.length; i++) {
+          const pre = fs.length > 1 ? `Clip ${i + 1} of ${fs.length} · ` : "";
+          ids.push(await uploadFile(fs[i], (p, m) => { const all = (before + p * fs[i].size) / total;
+            bar.style.width = (all * 100).toFixed(1) + "%"; pct.textContent = Math.floor(all * 100) + "%"; msg.textContent = pre + m; }));
+          before += fs[i].size;
+        }
+      } finally { keepAwake(false); }
+      source = ids.length > 1 ? { uploads: ids } : { upload: ids[0] };
+    } else source = S.pick.items.length > 1 ? { items: S.pick.items.map(({ root, path }) => ({ root, path })) } : { root: S.pick.items[0].root, path: S.pick.items[0].path };
     const j = await api("POST", "/api/jobs", { source, options: opts, save_defaults: $("#savedef").checked });
-    S.pick = null; toast("Editing started - I'll keep you posted");
+    S.pick = null; toast(o.make === "clips" ? "Looking for your best clips - I'll keep you posted" : "Editing started - I'll keep you posted");
     location.hash = "#/job/" + encodeURIComponent(j.name);
   } catch (e) { toast(e.message, true); btn.disabled = false; }
 }
@@ -667,6 +709,7 @@ function progressCard(j) {
     lg);
 }
 function stageText(j) {
+  if (j.mode === "clips" && j.stage === "rendered") return j.n_clips ? `${j.n_clips} clip(s) ready 🎉` : "No clips found";
   return { new: "Waiting to start", needs_broll: `I need your help with ${j.need_broll} B-roll moment(s)`, analyzed: "Analysis ready - review, then render",
     rendered: "Your edit is ready 🎉" }[j.stage] || j.stage;
 }
@@ -682,14 +725,16 @@ function patchProgress() {
 
 function viewJob() {
   const j = S.job;
+  const clipsMode = j.mode === "clips";
   const need = j.broll.filter(s => s.status === "needs_input").length;
-  const tabs = [["watch", "Watch"], ["broll", "B-roll", need], ["doodles", "Doodles"], ["text", "Text"], ["thumb", "Thumbnail"], ["publish", "Publish"]];
-  const body = { watch: tabWatch, broll: tabBroll, doodles: tabDoodles, text: tabText, thumb: tabThumb, publish: tabPublish }[S.tab] || tabWatch;
+  const tabs = clipsMode ? [["clips", "Clips", (j.clips || []).filter(c => c.enabled).length]] :
+    [["watch", "Watch"], ["broll", "B-roll", need], ["doodles", "Doodles"], ["text", "Text"], ["thumb", "Thumbnail"], ["publish", "Publish"]];
+  const body = clipsMode ? tabClips : ({ watch: tabWatch, broll: tabBroll, doodles: tabDoodles, text: tabText, thumb: tabThumb, publish: tabPublish }[S.tab] || tabWatch);
   const canRender = !running(j) && ["needs_broll", "analyzed", "rendered"].includes(j.stage);
   return h("div", {},
     h("div", { class: "row" }, h("a", { href: "#/", class: "iconbtn", style: "font-size:22px" }, "‹"),
       h("div", { class: "grow" }, h("div", { class: "ell", style: "font-weight:800;font-size:18px" }, j.title), h("div", { class: "row small" }, stageChip(j),
-        j.edit_duration ? h("span", { class: "muted" }, `${fmt(j.edit_duration)} · cut ${j.cuts.seconds}s`) : null))),
+        j.edit_duration ? h("span", { class: "muted" }, clipsMode ? `${j.n_clips} clip(s) · ${fmt(j.edit_duration)} in total` : `${fmt(j.edit_duration)} · cut ${j.cuts.seconds}s`) : null))),
     h("div", { style: "height:12px" }),
     progressCard(j),
     need && S.tab !== "broll" ? h("div", { class: "banner" }, `${need} moment(s) need B-roll. `, h("a", { href: "javascript:void 0", onclick: () => { S.tab = "broll"; loadJob(j.name, true); } }, "Choose now →")) : null,
@@ -698,7 +743,7 @@ function viewJob() {
     canRender ? h("div", { class: "sticky" }, h("div", { class: "inner" }, renderButton(j, need))) : null);
 }
 function renderButton(j, need) {
-  const label = j.stage === "rendered" ? "🔁  Re-render with my changes" : "🎬  Render my video";
+  const label = j.mode === "clips" ? "✂️  Re-cut my clips" : j.stage === "rendered" ? "🔁  Re-render with my changes" : "🎬  Render my video";
   return h("button", { class: "btn primary big", onclick: async () => {
     let missing = "";
     if (need) {
@@ -707,6 +752,40 @@ function renderButton(j, need) {
     }
     await act("POST", "/render", { missing }, "Rendering started");
   } }, label);
+}
+
+// ---------- clips (best-clips mode)
+function tabClips(j) {
+  const cs = j.clips || [];
+  if (!cs.length) return h("div", { class: "empty" }, h("div", { class: "big" }, running(j) ? "⏳" : "✂️"),
+    h("p", {}, running(j) ? "Your laptop is watching the whole video for the best moments. You can close this app and come back." : "No clips yet."));
+  const keep = cs.filter(c => !c.extra || c.enabled), extra = cs.filter(c => c.extra && !c.enabled);
+  const card = c => {
+    const kind = S.clipV && S.clipV[c.i] && c.vurl ? 1 : 0;
+    const url = kind ? c.vurl : c.url;
+    return h("div", { class: "card" + (c.enabled ? "" : " off") },
+      h("div", { class: "row" }, h("div", { class: "grow" }, h("b", {}, c.title || `Clip ${c.i + 1}`),
+        h("div", { class: "small muted" }, `${fmt(c.s)} – ${fmt(c.e)} · ${Math.round(c.e - c.s)}s`)),
+        h("span", { class: "chip " + (c.weak ? "warn" : c.score >= 7 ? "ok" : "") }, `${c.score.toFixed(1)}/10`),
+        sw(c.enabled, on => act("PATCH", `/clips/${c.i}`, { enabled: on }, on ? "Added - tap Re-cut" : "Removed - tap Re-cut"), running(j))),
+      c.reason ? h("p", { class: "small muted", style: "margin:6px 0" }, c.reason) : null,
+      c.hook ? h("p", { class: "small", style: "margin:0 0 6px" }, "Hook: “" + c.hook + "”") : null,
+      url && c.enabled ? h("div", {},
+        c.vurl ? h("div", { class: "seg", style: "margin:6px 0" },
+          h("button", { class: kind ? "" : "on", onclick: () => { (S.clipV = S.clipV || {})[c.i] = 0; $("#app").replaceChildren(viewJob()); } }, "Original"),
+          h("button", { class: kind ? "on" : "", onclick: () => { (S.clipV = S.clipV || {})[c.i] = 1; $("#app").replaceChildren(viewJob()); } }, "📱 Reel 9:16")) : null,
+        h("div", { class: "player" + (kind ? " v" : "") }, h("video", { controls: true, playsinline: true, preload: "none", poster: c.thumb ? fastMedia(c.thumb) : null, src: fastMedia(url) })),
+        h("div", { class: "btns" }, h("a", { class: "btn sm", href: fastMedia(url + "&dl=1") }, `⬇ Download (${mb(kind ? c.vsize : c.size)})`),
+          h("button", { class: "btn sm ghost", onclick: () => { const t = prompt("Clip title", c.title); if (t !== null && t.trim()) act("PATCH", `/clips/${c.i}`, { title: t.trim() }, "Renamed - tap Re-cut"); } }, "✏️ Title"),
+          h("button", { class: "btn sm ghost", onclick: () => { const v = prompt("Start and end (m:ss-m:ss)", `${fmt(c.s)}-${fmt(c.e)}`); if (!v) return;
+            const sec = x => x.trim().split(":").reduce((a, b) => a * 60 + Number(b), 0); const [a, b] = v.split("-");
+            if (a && b && !isNaN(sec(a)) && !isNaN(sec(b))) act("PATCH", `/clips/${c.i}`, { s: sec(a), e: sec(b) }, "Trimmed - tap Re-cut"); } }, "✂️ Trim")))
+        : c.enabled ? h("p", { class: "small muted" }, "Not cut yet - tap Re-cut.") : null);
+  };
+  return h("div", {}, keep.map(card),
+    extra.length ? h("h2", {}, "Runners-up") : null,
+    extra.length ? h("p", { class: "small muted" }, "Moments that scored lower. Switch one on and tap Re-cut to get it too.") : null,
+    extra.map(card));
 }
 
 // ---------- watch
@@ -724,6 +803,7 @@ function tabWatch(j) {
   return h("div", {},
     kinds.length > 1 ? h("div", { class: "seg", style: "margin-bottom:10px" }, kinds.map(x => h("button", { class: x === k ? "on" : "", onclick: () => { S.playerKind = x; $("#app").replaceChildren(viewJob()); } }, x === "youtube" ? "▶ YouTube" : "📱 Reel"))) : null,
     h("div", { class: "player" + (k === "reel" ? " v" : "") }, v),
+    captionToggles(j),
     isLocal() ? h("p", { class: "small muted" }, "⚡ Same Wi-Fi: playing the full-quality file directly from your laptop.") :
       h("div", { class: "row small muted", style: "margin:8px 0" }, h("span", { class: "grow" }, S.hd ? "Full quality (uses more data)" : "Phone preview (720p) - saves data"),
         h("button", { class: "btn sm", onclick: () => { S.hd = !S.hd; $("#app").replaceChildren(viewJob()); } }, S.hd ? "Preview" : "HD")),
@@ -735,6 +815,15 @@ function tabWatch(j) {
     h("div", { class: "btns" },
       h("button", { class: "btn", onclick: () => addDoodleHere() }, "✨ Doodle here"),
       h("button", { class: "btn", onclick: () => addTextHere() }, "💬 Pop-up text here")));
+}
+function captionToggles(j) {
+  const f = j.captions || {};
+  const outs = Object.keys(j.outputs_detail || {});
+  const row = k => h("div", { class: "opt" }, h("div", { class: "lbl" }, `Captions on the ${k === "youtube" ? "YouTube video" : "Reel"}`),
+    sw(!!f[k], async on => { await act("PATCH", "/captions", { [k]: on }, on ? "Captions on - tap Re-render" : "Captions off - tap Re-render"); }, running(j)));
+  return h("div", { class: "card", style: "margin-top:10px" }, h("h3", {}, "💬 Captions"),
+    ["youtube", "reel"].filter(k => !outs.length || outs.includes(k)).map(row),
+    h("p", { class: "small muted", style: "margin:6px 0 0" }, "Switch, then Re-render. Nothing is analysed again."));
 }
 async function addDoodleHere() {
   const t = S.player ? S.player.currentTime : 0;

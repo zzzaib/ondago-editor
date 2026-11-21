@@ -63,7 +63,9 @@ def detect_pause_and_filler_cuts(transcript: dict, vad: list[tuple[float, float]
                 if ov1 - ov0 < 0.12:
                     continue
                 isolated = ov0 - a >= 0.12 and b - ov1 >= 0.12
-                if isolated and ov1 - ov0 <= 0.7:
+                # longer untranscribed speech between words is usually a false start Whisper left out
+                limit = 1.6 if cfg.get("remove_false_starts", True) else 0.7
+                if isolated and ov1 - ov0 <= limit:
                     unrec.append((ov0, ov1))
         if inner_fill or unrec:
             label = " ".join(f["w"] for f in inner_fill) or "(um/uh)"
@@ -85,8 +87,8 @@ def protect_words(cuts: list[dict], transcript: dict, vad: list[tuple[float, flo
     pre = float(cfg.get("word_pad_before", 0.10))
     post = float(cfg.get("word_pad_after", 0.16))
     fillers = {norm(f) for f in cfg.get("filler_words", [])} if cfg.get("remove_fillers", True) else set()
-    prot: list[tuple[float, float, int]] = []
-    for w in flatten_words(transcript):
+    prot: list[tuple[float, float, int, int]] = []
+    for wi, w in enumerate(flatten_words(transcript)):
         if norm(w["w"]) in fillers:
             continue
         s, e = w["s"] - pre, w["e"] + post
@@ -95,18 +97,23 @@ def protect_words(cuts: list[dict], transcript: dict, vad: list[tuple[float, flo
                 e = max(e, min(ve + 0.04, w["e"] + 0.45))
             if vs <= w["s"] <= ve:
                 s = min(s, max(vs - 0.04, w["s"] - 0.30))
-        prot.append((max(0.0, s), e, w["seg"]))
+        prot.append((max(0.0, s), e, w["seg"], wi))
     prot.sort()
 
-    voiced = [(max(0.0, vs - 0.05), ve + 0.08, -1) for vs, ve in vad]
+    voiced = [(max(0.0, vs - 0.05), ve + 0.08, -1, -1) for vs, ve in vad]
+    # false starts sit inside continuous speech, so the padded / VAD-stretched regions above would swallow
+    # them: guard the neighbouring words with their own timings plus a small margin instead
+    tight = [(max(0.0, w["s"] - 0.03), w["e"] + 0.03, w["seg"], wi)
+             for wi, w in enumerate(flatten_words(transcript))]
     out = []
     for c in cuts:
         seg_ids = set(c.get("seg_ids", []))
+        word_ids = set(c.get("words", []))  # false starts: these words are meant to go
         pieces = [(c["s"], c["e"])]
         # a "silence" must really be silent: also keep any voice Whisper didn't transcribe
-        guard = prot + voiced if c["kind"] == "silence" else prot
-        for ps, pe, seg in guard:
-            if seg in seg_ids or pe <= c["s"] or ps >= c["e"]:
+        guard = prot + voiced if c["kind"] == "silence" else tight if c["kind"] == "false_start" else prot
+        for ps, pe, seg, wi in guard:
+            if seg in seg_ids or wi in word_ids or pe <= c["s"] or ps >= c["e"]:
                 continue
             nxt = []
             for a, b in pieces:
